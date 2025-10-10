@@ -1,238 +1,454 @@
 const express = require('express');
-const axios = require('axios');
+const app = express();
 const cors = require('cors');
+
+const allowedOrigins = [
+  'http://localhost:3000',
+  'http://localhost:63047',
+  /^http:\/\/localhost:\d+$/
+];
+
+app.use(cors({
+  origin: function(origin, callback) {
+    if (!origin) return callback(null, true);
+    
+    const isAllowed = allowedOrigins.some(allowed => {
+      if (typeof allowed === 'string') return allowed === origin;
+      if (allowed instanceof RegExp) return allowed.test(origin);
+      return false;
+    });
+    
+    if (isAllowed) {
+      callback(null, true);
+    } else {
+      console.warn(`CORS blocked origin: ${origin}`);
+      callback(new Error('Not allowed by CORS'));
+    }
+  },
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'Accept'],
+  credentials: true
+}));
+
+app.use(express.json());
+
+const axios = require('axios');
+const base64 = require('base-64');
 require('dotenv').config();
 
-const app = express();
-app.use(express.json());
-app.use(cors());
+const admin = require('firebase-admin');
 
-const PORT = process.env.PORT || 3000;
+try {
+  if (!admin.apps.length) {
+    admin.initializeApp({
+      credential: admin.credential.cert({
+        "type": "service_account",
+        "project_id": "jobportalapp-34abb",
+        "private_key_id": process.env.FIREBASE_PRIVATE_KEY_ID,
+        "private_key": process.env.FIREBASE_PRIVATE_KEY?.replace(/\\n/g, '\n'),
+        "client_email": process.env.FIREBASE_CLIENT_EMAIL,
+        "client_id": process.env.FIREBASE_CLIENT_ID,
+        "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+        "token_uri": "https://oauth2.googleapis.com/token",
+        "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+        "client_x509_cert_url": process.env.FIREBASE_CLIENT_CERT_URL
+      }),
+      databaseURL: "https://jobportalapp-34abb.firebaseio.com"
+    });
+    console.log('✅ Firebase initialized successfully');
+  }
+} catch (error) {
+  console.error('❌ Firebase initialization error:', error.message);
+}
 
-// M-Pesa credentials from environment variables
-const CONSUMER_KEY = process.env.MPESA_CONSUMER_KEY;
-const CONSUMER_SECRET = process.env.MPESA_CONSUMER_SECRET;
-const BUSINESS_SHORT_CODE = process.env.MPESA_SHORTCODE;
-const PASSKEY = process.env.MPESA_PASSKEY;
-const CALLBACK_URL = process.env.CALLBACK_URL;
+const db = admin.firestore();
 
-// Generate timestamp in format YYYYMMDDHHmmss
-const getTimestamp = () => {
-  const date = new Date();
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  const hour = String(date.getHours()).padStart(2, '0');
-  const minute = String(date.getMinutes()).padStart(2, '0');
-  const second = String(date.getSeconds()).padStart(2, '0');
-  return `${year}${month}${day}${hour}${minute}${second}`;
-};
+const consumerKey = process.env.MPESA_CONSUMER_KEY;
+const consumerSecret = process.env.MPESA_CONSUMER_SECRET;
+const shortcode = process.env.MPESA_SHORTCODE;
+const passkey = process.env.MPESA_PASSKEY;
+const callbackUrl = process.env.CALLBACK_URL;
 
-// Generate password
-const getPassword = (timestamp) => {
-  const data = BUSINESS_SHORT_CODE + PASSKEY + timestamp;
-  return Buffer.from(data).toString('base64');
-};
+const apiBaseUrl = 'https://sandbox.safaricom.co.ke';
 
-// Get OAuth access token
-const getAccessToken = async () => {
-  const auth = Buffer.from(`${CONSUMER_KEY}:${CONSUMER_SECRET}`).toString('base64');
+let accessToken = null;
+let tokenExpiry = null;
+
+const pendingRequests = new Map();
+
+// FIXED: Correct timestamp generation
+function generateTimestamp() {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  const hours = String(now.getHours()).padStart(2, '0');
+  const minutes = String(now.getMinutes()).padStart(2, '0');
+  const seconds = String(now.getSeconds()).padStart(2, '0');
+  
+  return `${year}${month}${day}${hours}${minutes}${seconds}`;
+}
+
+async function getAccessToken() {
+  if (accessToken && tokenExpiry && Date.now() < tokenExpiry) {
+    return accessToken;
+  }
+
+  const url = `${apiBaseUrl}/oauth/v1/generate?grant_type=client_credentials`;
+  const auth = base64.encode(`${consumerKey}:${consumerSecret}`);
   
   try {
-    const response = await axios.get(
-      'https://sandbox.safaricom.co.ke/oauth/v1/generate?grant_type=client_credentials',
-      {
-        headers: {
-          Authorization: `Basic ${auth}`
-        }
-      }
-    );
-    return response.data.access_token;
+    const res = await axios.get(url, { 
+      headers: { 
+        Authorization: `Basic ${auth}` 
+      } 
+    });
+    
+    accessToken = res.data.access_token;
+    tokenExpiry = Date.now() + (50 * 60 * 1000);
+    
+    return accessToken;
   } catch (error) {
-    console.error('Error getting access token:', error.response?.data || error.message);
-    throw error;
+    console.error('Token Generation Error:', error.response?.data || error.message);
+    throw new Error('Failed to generate access token');
   }
-};
+}
 
-// STK Push endpoint
+app.use((req, res, next) => {
+  console.log(`${new Date().toISOString()} - ${req.method} ${req.path} - Origin: ${req.headers.origin}`);
+  next();
+});
+
 app.post('/mpesa/stkpush', async (req, res) => {
-  const { phoneNumber, phone, amount, accountReference, transactionDesc } = req.body;
-
-  // Support both phoneNumber and phone field names
-  const phoneNum = phoneNumber || phone;
-
-  if (!phoneNum || !amount) {
-    return res.status(400).json({
-      success: false,
-      message: 'Phone number and amount are required'
-    });
-  }
-
-  // Format phone number (ensure it starts with 254)
-  let formattedPhone = phoneNum.toString().replace(/\s+/g, '');
-  if (formattedPhone.startsWith('0')) {
-    formattedPhone = '254' + formattedPhone.substring(1);
-  } else if (formattedPhone.startsWith('+254')) {
-    formattedPhone = formattedPhone.substring(1);
-  } else if (!formattedPhone.startsWith('254')) {
-    formattedPhone = '254' + formattedPhone;
-  }
-
-  const timestamp = getTimestamp();
-  const password = getPassword(timestamp);
-
-  const maxRetries = 2;
-  let retryCount = 0;
-
-  while (retryCount <= maxRetries) {
-    try {
-      const accessToken = await getAccessToken();
-
-      const stkPushData = {
-        BusinessShortCode: BUSINESS_SHORT_CODE,
-        Password: password,
-        Timestamp: timestamp,
-        TransactionType: 'CustomerPayBillOnline',
-        Amount: Math.ceil(amount),
-        PartyA: formattedPhone,
-        PartyB: BUSINESS_SHORT_CODE,
-        PhoneNumber: formattedPhone,
-        CallBackURL: CALLBACK_URL,
-        AccountReference: accountReference || 'Payment',
-        TransactionDesc: transactionDesc || 'Payment for services'
-      };
-
-      const response = await axios.post(
-        'https://sandbox.safaricom.co.ke/mpesa/stkpush/v1/processrequest',
-        stkPushData,
-        {
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': 'application/json'
-          }
-        }
-      );
-
-      res.json({
-        success: true,
-        message: 'STK push sent successfully',
-        data: response.data
-      });
-      return; // Exit if successful
-
-    } catch (error) {
-      const errorData = error.response?.data;
-      
-      // Check if it's a "system busy" error
-      if (errorData?.errorCode === '500.003.02' && retryCount < maxRetries) {
-        console.log(`Retry ${retryCount + 1}/${maxRetries} after "system busy" error...`);
-        retryCount++;
-        await new Promise(resolve => setTimeout(resolve, 3000)); // Wait 3 seconds
-        continue;
-      }
-      
-      // If not retryable or max retries reached, return error
-      console.error('STK Push Error:', errorData || error.message);
-      
-      let userMessage = 'Failed to initiate STK push';
-      
-      if (errorData?.errorCode === '500.003.02') {
-        userMessage = 'M-Pesa system is busy. Please try again in 2-5 minutes.';
-      } else if (errorData?.errorMessage) {
-        userMessage = errorData.errorMessage;
-      }
-      
-      res.status(500).json({
-        success: false,
-        message: userMessage,
-        ResponseCode: '1',
-        ResponseDescription: userMessage,
-        error: errorData || error.message
-      });
-      return;
-    }
-  }
-});
-
-// Callback endpoint for M-Pesa
-app.post('/mpesa/callback', (req, res) => {
-  console.log('--- M-Pesa Callback ---');
-  console.log(JSON.stringify(req.body, null, 2));
-
-  const callbackData = req.body.Body?.stkCallback;
-
-  if (callbackData) {
-    const { ResultCode, ResultDesc, CheckoutRequestID } = callbackData;
-
-    if (ResultCode === 0) {
-      console.log('Payment successful:', CheckoutRequestID);
-      // Handle successful payment here (update database, etc.)
-    } else {
-      console.log('Payment failed:', ResultDesc);
-      // Handle failed payment here
-    }
-  }
-
-  // Always respond with 200 to acknowledge receipt
-  res.json({ ResultCode: 0, ResultDesc: 'Success' });
-});
-
-// Query STK Push transaction status
-app.post('/mpesa/stkquery', async (req, res) => {
-  const { checkoutRequestId } = req.body;
-
-  if (!checkoutRequestId) {
-    return res.status(400).json({
-      success: false,
-      message: 'CheckoutRequestID is required'
-    });
-  }
-
-  const timestamp = getTimestamp();
-  const password = getPassword(timestamp);
-
   try {
-    const accessToken = await getAccessToken();
+    console.log('STK Push Request:', req.body);
+    
+    const { phoneNumber, amount, accountReference, transactionDesc } = req.body;
+    
+    if (!phoneNumber || !amount) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Phone number and amount are required' 
+      });
+    }
 
-    const queryData = {
-      BusinessShortCode: BUSINESS_SHORT_CODE,
+    let formattedPhone = phoneNumber.toString().trim();
+    if (formattedPhone.startsWith('0')) {
+      formattedPhone = '254' + formattedPhone.substring(1);
+    } else if (formattedPhone.startsWith('+254')) {
+      formattedPhone = formattedPhone.substring(1);
+    } else if (!formattedPhone.startsWith('254')) {
+      formattedPhone = '254' + formattedPhone;
+    }
+
+    const requestKey = `${formattedPhone}_${amount}_${accountReference}`;
+    const existingRequest = pendingRequests.get(requestKey);
+    
+    if (existingRequest && Date.now() - existingRequest < 60000) {
+      console.log('Duplicate request blocked:', requestKey);
+      return res.status(429).json({
+        success: false,
+        message: 'Duplicate request. Please wait before trying again.',
+        retryAfter: 60
+      });
+    }
+    
+    pendingRequests.set(requestKey, Date.now());
+    setTimeout(() => pendingRequests.delete(requestKey), 60000);
+
+    const token = await getAccessToken();
+    const timestamp = generateTimestamp();
+    const password = base64.encode(`${shortcode}${passkey}${timestamp}`);
+    
+    const url = `${apiBaseUrl}/mpesa/stkpush/v1/processrequest`;
+    
+    const data = {
+      BusinessShortCode: shortcode,
       Password: password,
       Timestamp: timestamp,
-      CheckoutRequestID: checkoutRequestId
+      TransactionType: 'CustomerPayBillOnline',
+      Amount: amount,
+      PartyA: formattedPhone,
+      PartyB: shortcode,
+      PhoneNumber: formattedPhone,
+      CallBackURL: callbackUrl,
+      AccountReference: accountReference || 'JobPayment',
+      TransactionDesc: transactionDesc || 'Payment for job service',
     };
 
-    const response = await axios.post(
-      'https://sandbox.safaricom.co.ke/mpesa/stkpushquery/v1/query',
-      queryData,
-      {
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json'
-        }
-      }
-    );
+    console.log('Sending STK Push with data:', { ...data, Password: '***', Timestamp: timestamp });
 
-    res.json({
-      success: true,
-      data: response.data
+    const response = await axios.post(url, data, { 
+      headers: { 
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      timeout: 30000
+    });
+
+    console.log('M-Pesa Response:', response.data);
+
+    try {
+      const transactionData = {
+        checkoutRequestId: response.data.CheckoutRequestID,
+        merchantRequestId: response.data.MerchantRequestID,
+        phoneNumber: formattedPhone,
+        originalPhoneNumber: phoneNumber,
+        amount: amount,
+        accountReference: accountReference || 'JobPayment',
+        transactionDesc: transactionDesc || 'Payment for job service',
+        status: 'PENDING',
+        initiatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        responseCode: response.data.ResponseCode,
+        responseDescription: response.data.ResponseDescription,
+        customerMessage: response.data.CustomerMessage
+      };
+
+      await db.collection('mpesa_transactions').doc(response.data.CheckoutRequestID).set(transactionData);
+      console.log('✅ Transaction saved to Firestore');
+    } catch (firestoreError) {
+      console.error('❌ Firestore save error:', firestoreError.message);
+    }
+
+    res.json({ 
+      success: true, 
+      message: 'STK push sent successfully', 
+      data: {
+        checkoutRequestId: response.data.CheckoutRequestID,
+        merchantRequestId: response.data.MerchantRequestID,
+        customerMessage: response.data.CustomerMessage,
+        responseCode: response.data.ResponseCode,
+        responseDescription: response.data.ResponseDescription
+      }
     });
 
   } catch (error) {
-    console.error('Query Error:', error.response?.data || error.message);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to query transaction',
-      error: error.response?.data || error.message
+    console.error('STK Push Error:', error.response?.data || error.message);
+    res.status(500).json({ 
+      success: false, 
+      message: error.response?.data?.errorMessage || error.message,
+      errorCode: error.response?.data?.requestId || 'UNKNOWN_ERROR'
     });
   }
 });
 
-// Health check endpoint
-app.get('/health', (req, res) => {
-  res.json({ status: 'OK', message: 'M-Pesa server is running' });
+app.post('/mpesa/stkquery', async (req, res) => {
+  try {
+    const { checkoutRequestId } = req.body;
+    
+    if (!checkoutRequestId) {
+      return res.status(400).json({ 
+        success: false, 
+        message: 'Checkout Request ID is required' 
+      });
+    }
+
+    const token = await getAccessToken();
+    const timestamp = generateTimestamp();
+    const password = base64.encode(`${shortcode}${passkey}${timestamp}`);
+    const url = `${apiBaseUrl}/mpesa/stkpushquery/v1/query`;
+    
+    const data = {
+      BusinessShortCode: shortcode,
+      Password: password,
+      Timestamp: timestamp,
+      CheckoutRequestID: checkoutRequestId,
+    };
+
+    const response = await axios.post(url, data, { 
+      headers: { 
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      timeout: 30000
+    });
+
+    res.json({ success: true, data: response.data });
+  } catch (error) {
+    console.error('STK Query Error:', error.response?.data || error.message);
+    res.status(500).json({ 
+      success: false, 
+      message: error.response?.data?.errorMessage || error.message 
+    });
+  }
 });
 
-app.listen(PORT, () => {
-  console.log(`M-Pesa server running on port ${PORT}`);
-  console.log(`Callback URL: ${CALLBACK_URL}`);
+app.get('/mpesa/status/:checkoutRequestId', async (req, res) => {
+  try {
+    const checkoutRequestId = req.params.checkoutRequestId;
+    
+    const token = await getAccessToken();
+    const timestamp = generateTimestamp();
+    const password = base64.encode(`${shortcode}${passkey}${timestamp}`);
+    const url = `${apiBaseUrl}/mpesa/stkpushquery/v1/query`;
+    
+    const data = {
+      BusinessShortCode: shortcode,
+      Password: password,
+      Timestamp: timestamp,
+      CheckoutRequestID: checkoutRequestId,
+    };
+
+    const response = await axios.post(url, data, { 
+      headers: { 
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json'
+      },
+      timeout: 30000
+    });
+
+    const mpesaData = response.data;
+    let status = 'PENDING';
+    const resultCode = mpesaData.ResultCode || '-1';
+
+    if (resultCode === '0') {
+      status = 'SUCCESS';
+    } else if (['1032', '1', '2001', '1031'].includes(resultCode)) {
+      status = 'FAILED';
+    } else if (resultCode === '1037') {
+      status = 'TIMEOUT';
+    }
+
+    let txData = {
+      checkoutRequestId,
+      merchantRequestId: mpesaData.MerchantRequestID || '',
+      status,
+      resultCode,
+      resultDesc: mpesaData.ResultDesc || 'Unknown',
+      lastChecked: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    };
+
+    if (status === 'SUCCESS' && mpesaData.CallbackMetadata?.Item) {
+      mpesaData.CallbackMetadata.Item.forEach(item => {
+        switch (item.Name) {
+          case 'Amount': txData.amount = item.Value; break;
+          case 'MpesaReceiptNumber': txData.mpesaReceiptNumber = item.Value; break;
+          case 'TransactionDate': txData.transactionDate = item.Value; break;
+          case 'PhoneNumber': txData.phoneNumber = item.Value; break;
+        }
+      });
+      
+      try {
+        await db.collection('mpesa_transactions').doc(checkoutRequestId).set(txData, { merge: true });
+      } catch (firestoreError) {
+        console.error('Firestore update error:', firestoreError.message);
+      }
+    }
+
+    res.json({ success: true, data: txData });
+
+  } catch (error) {
+    console.error('Status Check Error:', error.response?.data || error.message);
+    res.json({
+      success: true,
+      data: { 
+        checkoutRequestId: req.params.checkoutRequestId,
+        status: 'PENDING', 
+        resultCode: -1, 
+        resultDesc: 'Transaction still processing'
+      },
+    });
+  }
+});
+
+app.post('/mpesa/callback', (req, res) => {
+  res.status(200).json({ ResultCode: 0, ResultDesc: "Success" });
+  processCallback(req.body).catch(console.error);
+});
+
+async function processCallback(callbackData) {
+  try {
+    console.log('M-Pesa Callback:', JSON.stringify(callbackData, null, 2));
+    
+    if (!callbackData.Body?.stkCallback) return;
+
+    const callback = callbackData.Body.stkCallback;
+    const checkoutRequestId = callback.CheckoutRequestID;
+    
+    let status = callback.ResultCode === 0 ? 'SUCCESS' : 
+                 callback.ResultCode === 1032 ? 'CANCELLED' : 'FAILED';
+    
+    let txData = {
+      checkoutRequestId,
+      merchantRequestId: callback.MerchantRequestID,
+      resultCode: callback.ResultCode,
+      resultDesc: callback.ResultDesc,
+      status,
+      callbackReceived: admin.firestore.FieldValue.serverTimestamp(),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    };
+
+    if (status === 'SUCCESS' && callback.CallbackMetadata?.Item) {
+      callback.CallbackMetadata.Item.forEach(item => {
+        switch (item.Name) {
+          case 'Amount': txData.amount = item.Value; break;
+          case 'MpesaReceiptNumber': txData.mpesaReceiptNumber = item.Value; break;
+          case 'TransactionDate': txData.transactionDate = item.Value; break;
+          case 'PhoneNumber': txData.phoneNumber = item.Value; break;
+        }
+      });
+    }
+    
+    await db.collection('mpesa_transactions').doc(checkoutRequestId).set(txData, { merge: true });
+    console.log(`✅ Transaction ${checkoutRequestId} updated: ${status}`);
+  } catch (error) {
+    console.error('Callback Processing Error:', error);
+  }
+}
+
+app.get('/mpesa/transactions', async (req, res) => {
+  try {
+    const { phoneNumber, limit = 10 } = req.query;
+    let query = db.collection('mpesa_transactions').orderBy('initiatedAt', 'desc').limit(parseInt(limit));
+    
+    if (phoneNumber) {
+      let formattedPhone = phoneNumber.toString().trim();
+      if (formattedPhone.startsWith('0')) {
+        formattedPhone = '254' + formattedPhone.substring(1);
+      } else if (formattedPhone.startsWith('+254')) {
+        formattedPhone = formattedPhone.substring(1);
+      }
+      query = query.where('phoneNumber', '==', formattedPhone);
+    }
+    
+    const snapshot = await query.get();
+    const transactions = [];
+    snapshot.forEach(doc => {
+      const data = doc.data();
+      transactions.push({
+        id: doc.id,
+        ...data,
+        initiatedAt: data.initiatedAt?.toDate?.() || data.initiatedAt,
+        updatedAt: data.updatedAt?.toDate?.() || data.updatedAt
+      });
+    });
+    
+    res.json({ success: true, data: transactions });
+  } catch (error) {
+    console.error('Get Transactions Error:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+app.get('/', (req, res) => {
+  res.json({ 
+    success: true, 
+    message: 'M-Pesa API Server is running',
+    project: 'jobportalapp-34abb',
+    environment: 'sandbox',
+    cors: 'enabled for all localhost ports'
+  });
+});
+
+app.use((req, res) => {
+  res.status(404).json({ success: false, message: 'Endpoint not found' });
+});
+
+const port = process.env.PORT || 3000;
+app.listen(port, () => {
+  console.log(`🚀 Server running on port ${port}`);
+  console.log(`📞 Callback URL: ${callbackUrl}`);
+  console.log(`🔧 CORS Enabled for all localhost ports`);
 });
